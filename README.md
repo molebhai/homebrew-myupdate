@@ -9,6 +9,7 @@ upgrades only the ones you select. Packages you save start selected next time.
 ```
 ? Select packages to upgrade
 ↑/↓ move · space toggle · a all · s save as always · enter upgrade · q quit
+Edit the whole always-upgrade list with brew myupdate --setup.
 
 ❯ ◉ git           formula  2.47.0 → 2.47.1  (always)
   ◯ node          formula  23.3.0 → 23.4.0
@@ -38,6 +39,7 @@ To remove it: `brew untap molebhai/myupdate`.
 ```sh
 brew myupdate            # outdated formulae and casks
 brew myupdate --greedy   # also casks that update themselves or use version :latest
+brew myupdate --setup    # change your always-upgrade list
 ```
 
 | Key             | Action                                  |
@@ -51,13 +53,24 @@ brew myupdate --greedy   # also casks that update themselves or use version :lat
 
 ## The always-upgrade list
 
-Pressing `s` saves which of the listed packages are selected to
-`~/.config/brew-myupdate/always` (or `$XDG_CONFIG_HOME/brew-myupdate/always`).
-Those packages start selected next time. Packages not in the current list keep
-their saved setting.
+Some packages you always want upgraded; others you'd rather hold back. The
+always-upgrade list holds the first kind: they start selected whenever they
+are outdated.
 
-The file has one package per line, as `formula:<name>` or `cask:<name>`, so
-you can edit it by hand too.
+The first time you run `brew myupdate`, it lists the packages you installed
+(formulae you asked for, not their dependencies, and all casks) and asks which
+to always upgrade. Press `q` to skip; it asks again next time.
+
+To change the list later:
+
+- `brew myupdate --setup` shows the same list, with your current choices
+  selected. Toggle packages and press enter to save.
+- `s` in the upgrade checklist saves which of the listed packages are selected.
+  Packages not in that list keep their setting.
+
+The list lives in `~/.config/brew-myupdate/always` (or
+`$XDG_CONFIG_HOME/brew-myupdate/always`), one `formula:<name>` or
+`cask:<name>` per line.
 
 ## License
 

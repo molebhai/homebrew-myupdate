@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-#:  * `myupdate` [`--greedy`]
+#:  * `myupdate` [`--greedy`] [`--setup`]
 #:
 #:  Update Homebrew, then pick which outdated formulae and casks to upgrade
-#:  from a checklist. Press `s` in the checklist to save the selection;
-#:  saved packages start selected next time.
+#:  from a checklist. Packages on your always-upgrade list start selected.
+#:  The first run asks you to pick that list from your installed packages.
 #:
 #:      --greedy                     Also list casks that update themselves
 #:                                   or have `version :latest`.
+#:      --setup                      Change the always-upgrade list: pick from
+#:                                   your installed packages, then exit.
 """Select which Homebrew formulae and casks to upgrade."""
 
 import argparse
@@ -31,7 +33,7 @@ def preferences_path():
 
 
 def save_preferences(path, always):
-    path = path.resolve()  # write through a symlink into the tools repo
+    path = path.resolve()  # write through a symlink, e.g. into a dotfiles repo
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
         temporary = Path(file.name)
@@ -51,7 +53,6 @@ KEYS = {
     "\r": "submit", "\n": "submit",
     "q": "quit", "\x1b": "quit",
 }
-HELP = "↑/↓ move · space toggle · a all · s save as always · enter upgrade · q quit"
 
 
 def style(code, text):
@@ -62,6 +63,10 @@ def fit(text, width):
     return text if len(text) <= width else text[: max(0, width - 1)] + "…"
 
 
+def name_of(key):
+    return key.split(":", 1)[1]
+
+
 def read_key(fd):
     key = os.read(fd, 1).decode(errors="ignore")
     if key == "\x1b":
@@ -70,34 +75,30 @@ def read_key(fd):
     return KEYS.get(key)
 
 
-def item_line(key, item, name_width, always):
-    kind, name = key.split(":", 1)
-    installed = ", ".join(item["installed_versions"])
-    note = "  (always)" if key in always else ""
-    return f"{name:<{name_width}}  {kind:<7}  {installed} → {item['current_version']}{note}"
-
-
-def render(items, selected, always, cursor, top, height, message):
+def render(header, keys, selected, describe, cursor, top, height, message):
     width = (shutil.get_terminal_size().columns or 80) - 1
-    name_width = max(len(key.split(":", 1)[1]) for key, _ in items)
-    lines = [style("1", fit("? Select packages to upgrade", width)), style("2", fit(HELP, width))]
+    lines = [style("1", fit(header[0], width))] + [style("2", fit(line, width)) for line in header[1:]]
     lines.append(style("2", "  ↑ more") if top > 0 else "")
-    for index in range(top, min(top + height, len(items))):
-        key, item = items[index]
+    for index in range(top, min(top + height, len(keys))):
+        key = keys[index]
         circle = style("32", "◉") if key in selected else "◯"
-        text = fit(item_line(key, item, name_width, always), width - 4)
+        text = fit(describe(key), width - 4)
         if index == cursor:
             lines.append(style("36", "❯ ") + circle + " " + style("36", text))
         else:
             lines.append("  " + circle + " " + text)
-    lines.append(style("2", "  ↓ more") if top + height < len(items) else "")
-    lines.append(fit(message or f"{len(selected)} of {len(items)} selected", width))
+    lines.append(style("2", "  ↓ more") if top + height < len(keys) else "")
+    lines.append(fit(message or f"{len(selected)} of {len(keys)} selected", width))
     return lines
 
 
-def choose(items, path, always):
-    keys = {key for key, _ in items}
-    selected = keys & always
+def checklist(header, keys, selected, describe, save=None):
+    """Let the user pick from keys. Return the selected keys, or None if they quit.
+
+    header is the title, then dim lines below it. save, if given, is called
+    with the selection when the user presses s, and returns a message.
+    """
+    selected = set(selected) & set(keys)
     cursor, top, drawn, message = 0, 0, 0, ""
 
     fd = sys.stdin.fileno()
@@ -107,9 +108,9 @@ def choose(items, path, always):
         tty.setcbreak(fd)
         out.write("\x1b[?25l")
         while True:
-            height = max(3, min(len(items), shutil.get_terminal_size().lines - 6))
+            height = max(3, min(len(keys), shutil.get_terminal_size().lines - len(header) - 4))
             top = min(max(top, cursor - height + 1), cursor)
-            lines = render(items, selected, always, cursor, top, height, message)
+            lines = render(header, keys, selected, describe, cursor, top, height, message)
             if drawn:
                 out.write(f"\x1b[{drawn}A\r")
             out.write("\x1b[J" + "\n".join(lines) + "\n")
@@ -118,20 +119,16 @@ def choose(items, path, always):
             message = ""
 
             action = read_key(fd)
-            key = items[cursor][0]
             if action == "up":
-                cursor = (cursor - 1) % len(items)
+                cursor = (cursor - 1) % len(keys)
             elif action == "down":
-                cursor = (cursor + 1) % len(items)
+                cursor = (cursor + 1) % len(keys)
             elif action == "toggle":
-                selected.symmetric_difference_update({key})
+                selected.symmetric_difference_update({keys[cursor]})
             elif action == "all":
-                selected = set() if selected == keys else set(keys)
-            elif action == "save":
-                always.difference_update(keys)
-                always.update(selected)
-                save_preferences(path, always)
-                message = style("32", f"Saved always-update list to {path}")
+                selected = set() if len(selected) == len(keys) else set(keys)
+            elif action == "save" and save:
+                message = save(selected)
             elif action in ("submit", "quit"):
                 break
     finally:
@@ -141,10 +138,78 @@ def choose(items, path, always):
         out.write("\x1b[?25h")
         out.flush()
 
-    if action == "quit" or not selected:
+    return None if action == "quit" else selected
+
+
+def installed_packages(brew):
+    """Map formula:name and cask:name to installed version, for the formulae
+    the user installed (not dependencies) and all casks."""
+    info = json.loads(subprocess.check_output([brew, "info", "--json=v2", "--installed"]))
+    packages = {}
+    for formula in info["formulae"]:
+        if any(install["installed_on_request"] for install in formula["installed"]):
+            packages[f"formula:{formula['name']}"] = formula["installed"][-1]["version"]
+    for cask in info["casks"]:
+        packages[f"cask:{cask['token']}"] = cask["installed"] or cask["version"]
+    return dict(sorted(packages.items(), key=lambda item: name_of(item[0])))
+
+
+def setup(brew, path, always, first_run):
+    """Ask which installed packages to always upgrade. Return the new list."""
+    packages = installed_packages(brew)
+    if not packages:
+        return always
+    keys = list(packages)
+    name_width = max(len(name_of(key)) for key in keys)
+
+    def describe(key):
+        kind = key.split(":", 1)[0]
+        return f"{name_of(key):<{name_width}}  {kind:<7}  {packages[key]}"
+
+    header = [
+        "? Which packages should brew myupdate always upgrade?",
+        "They start selected whenever they are outdated. Change this anytime with brew myupdate --setup.",
+        "↑/↓ move · space toggle · a all · enter save · q skip",
+    ]
+    selected = checklist(header, keys, always, describe)
+    if selected is None:
+        later = "It asks again next time, or run" if first_run else "Run it again with"
+        print(style("2", f"Skipped setup. {later} brew myupdate --setup."))
+        return always
+    always = (always - set(keys)) | selected
+    save_preferences(path, always)
+    print(style("32", "✔") + f" Always upgrading {len(selected)} packages. Saved to {path}")
+    return always
+
+
+def choose(items, path, always):
+    keys = [key for key, _ in items]
+    found = dict(items)
+    name_width = max(len(name_of(key)) for key in keys)
+
+    def describe(key):
+        kind = key.split(":", 1)[0]
+        item = found[key]
+        installed = ", ".join(item["installed_versions"])
+        note = "  (always)" if key in always else ""
+        return f"{name_of(key):<{name_width}}  {kind:<7}  {installed} → {item['current_version']}{note}"
+
+    def save(selected):
+        always.difference_update(keys)
+        always.update(selected)
+        save_preferences(path, always)
+        return style("32", f"Saved always-upgrade list to {path}")
+
+    header = [
+        "? Select packages to upgrade",
+        "↑/↓ move · space toggle · a all · s save as always · enter upgrade · q quit",
+        "Edit the whole always-upgrade list with brew myupdate --setup.",
+    ]
+    selected = checklist(header, keys, always, describe, save)
+    if not selected:
         print(style("2", "No packages upgraded."))
         return set()
-    names = [key.split(":", 1)[1] for key, _ in items if key in selected]
+    names = [name_of(key) for key in keys if key in selected]
     print(style("32", "✔") + f" Upgrading {len(names)}: " + ", ".join(names))
     return selected
 
@@ -154,17 +219,30 @@ def main():
     parser = argparse.ArgumentParser(
         prog="brew myupdate",
         description=__doc__,
-        epilog=f"Press s in the checklist to save the selection to {path}; saved packages start selected.",
+        epilog=f"Your always-upgrade list is saved in {path}.",
     )
     parser.add_argument("--greedy", action="store_true", help="include self-updating and latest casks")
+    parser.add_argument("--setup", action="store_true", help="change the always-upgrade list, then exit")
     args = parser.parse_args()
 
     try:
         always = set(path.read_text(encoding="utf-8").splitlines())
+        first_run = False
     except FileNotFoundError:
         always = set()
+        first_run = True
 
     brew = os.environ.get("HOMEBREW_BREW_FILE") or "brew"
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    if args.setup and not interactive:
+        print("Run brew myupdate --setup in an interactive terminal.", file=sys.stderr)
+        return 1
+    if args.setup:
+        setup(brew, path, always, first_run)
+        return 0
+    if first_run and interactive:
+        always = setup(brew, path, always, first_run)
+
     subprocess.run([brew, "update"], check=True)
     greedy = ["--greedy"] if args.greedy else []
     outdated = json.loads(subprocess.check_output([brew, "outdated", "--json=v2", *greedy]))
@@ -173,7 +251,7 @@ def main():
         print("Homebrew packages are up to date.")
         return 0
 
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+    if not interactive:
         print("Run brew myupdate in an interactive terminal to select upgrades.", file=sys.stderr)
         return 1
 
