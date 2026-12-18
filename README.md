@@ -21,9 +21,12 @@ upgrades only the ones you select. Packages you save start selected next time.
 
 ```sh
 brew tap molebhai/myupdate
+brew trust --command molebhai/myupdate/myupdate
 ```
 
-That's all: `brew myupdate` now works, and `brew update` keeps it current.
+Homebrew runs commands from a third-party tap only once you trust them; the
+second line trusts this one command. `brew myupdate` then works, and
+`brew update` keeps it current.
 
 Needs Homebrew on macOS or Linux and `python3` (macOS ships it with the
 Command Line Tools, which Homebrew already requires). No packages to install.
