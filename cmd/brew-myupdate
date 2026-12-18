@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-#:  * `myupdate` [`--greedy`] [`--setup`]
+#:  * `myupdate` [`--greedy`] [`--setup` | `--auto` | `--schedule` HH:MM | `--unschedule`]
 #:
 #:  Update Homebrew, then pick which outdated formulae and casks to upgrade
 #:  from a checklist. Packages on your always-upgrade list start selected.
@@ -9,9 +9,15 @@
 #:                                   or have `version :latest`.
 #:      --setup                      Change the always-upgrade list: pick from
 #:                                   your installed packages, then exit.
+#:      --auto                       No checklist: upgrade only the outdated
+#:                                   packages on the always-upgrade list.
+#:      --schedule                   Run `--auto` every day at HH:MM (macOS,
+#:                                   launchd). Add `--greedy` to pass it on.
+#:      --unschedule                 Stop the daily `--auto` run.
 """Select which Homebrew formulae and casks to upgrade."""
 
 import argparse
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -20,11 +26,61 @@ import shutil
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile
+import plistlib
 import termios
 import tty
 
 
 KINDS = (("formula", "formulae"), ("cask", "casks"))
+LABEL = "com.github.molebhai.brew-myupdate"
+
+
+def agent_path():
+    return Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+
+
+def log_path():
+    return Path.home() / "Library" / "Logs" / "brew-myupdate.log"
+
+
+def unschedule():
+    """Remove the launchd agent. Return whether there was one."""
+    path = agent_path()
+    if not path.exists():
+        return False
+    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}", str(path)], stderr=subprocess.DEVNULL)
+    path.unlink()
+    return True
+
+
+def schedule(when, greedy, brew):
+    """Install a launchd agent that runs brew myupdate --auto daily at when (HH:MM)."""
+    if sys.platform != "darwin":
+        raise ValueError("--schedule needs macOS; elsewhere, run brew myupdate --auto from cron")
+    try:
+        hour, minute = (int(part) for part in when.split(":"))
+    except ValueError:
+        hour = -1
+    if not (0 <= hour < 24 and 0 <= minute < 60):
+        raise ValueError(f"--schedule wants a time like 08:30, not {when!r}")
+    program = [shutil.which(brew) or brew, "myupdate", "--auto", *(["--greedy"] if greedy else [])]
+    agent = {
+        "Label": LABEL,
+        "ProgramArguments": program,
+        # Homebrew narrows PATH for its commands; HOMEBREW_PATH is the user's own.
+        "EnvironmentVariables": {"PATH": os.environ.get("HOMEBREW_PATH") or os.environ["PATH"]},
+        "StartCalendarInterval": {"Hour": hour, "Minute": minute},
+        "StandardOutPath": str(log_path()),
+        "StandardErrorPath": str(log_path()),
+    }
+    unschedule()
+    path = agent_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as file:
+        plistlib.dump(agent, file)
+    subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(path)], check=True)
+    print(style("32", "✔") + f" Running brew myupdate --auto{' --greedy' if greedy else ''} daily at {hour:02}:{minute:02}.")
+    print(style("2", f"Log: {log_path()}. Stop with brew myupdate --unschedule."))
 
 
 def preferences_path():
@@ -228,8 +284,20 @@ def main():
         epilog=f"Your always-upgrade list is saved in {path}.",
     )
     parser.add_argument("--greedy", action="store_true", help="include self-updating and latest casks")
-    parser.add_argument("--setup", action="store_true", help="change the always-upgrade list, then exit")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--setup", action="store_true", help="change the always-upgrade list, then exit")
+    mode.add_argument("--auto", action="store_true", help="no checklist: upgrade only always-upgrade packages")
+    mode.add_argument("--schedule", metavar="HH:MM", help="run --auto every day at this time (macOS)")
+    mode.add_argument("--unschedule", action="store_true", help="stop the daily --auto run")
     args = parser.parse_args()
+
+    brew = os.environ.get("HOMEBREW_BREW_FILE") or "brew"
+    if args.schedule:
+        schedule(args.schedule, args.greedy, brew)
+        return 0
+    if args.unschedule:
+        print("Stopped the daily run." if unschedule() else "No daily run was scheduled.")
+        return 0
 
     try:
         always = set(path.read_text(encoding="utf-8").splitlines())
@@ -238,7 +306,6 @@ def main():
         always = set()
         first_run = True
 
-    brew = os.environ.get("HOMEBREW_BREW_FILE") or "brew"
     interactive = sys.stdin.isatty() and sys.stdout.isatty()
     if args.setup and not interactive:
         print("Run brew myupdate --setup in an interactive terminal.", file=sys.stderr)
@@ -246,8 +313,10 @@ def main():
     if args.setup:
         setup(brew, path, always, first_run)
         return 0
-    if first_run and interactive:
+    if first_run and interactive and not args.auto:
         always = setup(brew, path, always, first_run)
+    if args.auto:
+        print(f"--- {datetime.now():%Y-%m-%d %H:%M} brew myupdate --auto", flush=True)
 
     subprocess.run([brew, "update"], check=True)
     greedy = ["--greedy"] if args.greedy else []
@@ -258,11 +327,15 @@ def main():
         print("Homebrew packages are up to date.")
         return 0
 
-    if not interactive:
-        print("Run brew myupdate in an interactive terminal to select upgrades.", file=sys.stderr)
+    if args.auto:
+        selected = {key for key, _ in items} & always
+        names = [name_of(key) for key, _ in items if key in selected]
+        print(f"Upgrading {len(names)}: " + ", ".join(names) if names else "None of the outdated packages are on the always-upgrade list.", flush=True)
+    elif not interactive:
+        print("Run brew myupdate in an interactive terminal, or use --auto.", file=sys.stderr)
         return 1
-
-    selected = choose(items, path, always)
+    else:
+        selected = choose(items, path, always)
     result = 0
     for kind, _ in KINDS:
         names = [item["name"] for key, item in items if key in selected and key.startswith(f"{kind}:")]

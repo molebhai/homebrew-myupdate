@@ -40,6 +40,7 @@ To remove it: `brew untap molebhai/myupdate`.
 brew myupdate            # outdated formulae and casks
 brew myupdate --greedy   # also casks that update themselves or use version :latest
 brew myupdate --setup    # change your always-upgrade list
+brew myupdate --auto     # no checklist: upgrade only always-upgrade packages
 ```
 
 | Key             | Action                                  |
@@ -71,6 +72,22 @@ To change the list later:
 The list lives in `~/.config/brew-myupdate/always` (or
 `$XDG_CONFIG_HOME/brew-myupdate/always`), one `formula:<name>` or
 `cask:<name>` per line.
+
+## Upgrade automatically every day
+
+```sh
+brew myupdate --schedule 08:00            # run brew myupdate --auto daily at 08:00
+brew myupdate --schedule 08:00 --greedy   # same, with --greedy
+brew myupdate --unschedule                # stop it
+```
+
+`--auto` skips the checklist and upgrades only the outdated packages on your
+always-upgrade list. `--schedule` runs it from a launchd agent
+(`~/Library/LaunchAgents/com.github.molebhai.brew-myupdate.plist`), so macOS
+only; on Linux, run `brew myupdate --auto` from cron. Rerun `--schedule` to
+change the time. Output goes to `~/Library/Logs/brew-myupdate.log`. If the Mac
+is asleep at that time, launchd runs it when it wakes. A cask whose upgrade
+asks for your password fails in the log; upgrade it by hand.
 
 ## License
 
