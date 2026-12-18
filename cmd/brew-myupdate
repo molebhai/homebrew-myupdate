@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+#:  * `myupdate` [`--greedy`]
+#:
+#:  Update Homebrew, then pick which outdated formulae and casks to upgrade
+#:  from a checklist. Press `s` in the checklist to save the selection;
+#:  saved packages start selected next time.
+#:
+#:      --greedy                     Also list casks that update themselves
+#:                                   or have `version :latest`.
+"""Select which Homebrew formulae and casks to upgrade."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import select
+import shutil
+import subprocess
+import sys
+from tempfile import NamedTemporaryFile
+import termios
+import tty
+
+
+KINDS = (("formula", "formulae"), ("cask", "casks"))
+
+
+def preferences_path():
+    config = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
+    return Path(config) / "brew-myupdate" / "always"
+
+
+def save_preferences(path, always):
+    path = path.resolve()  # write through a symlink into the tools repo
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            for key in sorted(always):
+                print(key, file=file)
+            file.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+KEYS = {
+    "\x1b[A": "up", "\x1bOA": "up", "k": "up",
+    "\x1b[B": "down", "\x1bOB": "down", "j": "down",
+    " ": "toggle", "a": "all", "s": "save",
+    "\r": "submit", "\n": "submit",
+    "q": "quit", "\x1b": "quit",
+}
+HELP = "↑/↓ move · space toggle · a all · s save as always · enter upgrade · q quit"
+
+
+def style(code, text):
+    return f"\x1b[{code}m{text}\x1b[0m"
+
+
+def fit(text, width):
+    return text if len(text) <= width else text[: max(0, width - 1)] + "…"
+
+
+def read_key(fd):
+    key = os.read(fd, 1).decode(errors="ignore")
+    if key == "\x1b":
+        while len(key) < 3 and select.select([fd], [], [], 0.05)[0]:
+            key += os.read(fd, 1).decode(errors="ignore")
+    return KEYS.get(key)
+
+
+def item_line(key, item, name_width, always):
+    kind, name = key.split(":", 1)
+    installed = ", ".join(item["installed_versions"])
+    note = "  (always)" if key in always else ""
+    return f"{name:<{name_width}}  {kind:<7}  {installed} → {item['current_version']}{note}"
+
+
+def render(items, selected, always, cursor, top, height, message):
+    width = (shutil.get_terminal_size().columns or 80) - 1
+    name_width = max(len(key.split(":", 1)[1]) for key, _ in items)
+    lines = [style("1", fit("? Select packages to upgrade", width)), style("2", fit(HELP, width))]
+    lines.append(style("2", "  ↑ more") if top > 0 else "")
+    for index in range(top, min(top + height, len(items))):
+        key, item = items[index]
+        circle = style("32", "◉") if key in selected else "◯"
+        text = fit(item_line(key, item, name_width, always), width - 4)
+        if index == cursor:
+            lines.append(style("36", "❯ ") + circle + " " + style("36", text))
+        else:
+            lines.append("  " + circle + " " + text)
+    lines.append(style("2", "  ↓ more") if top + height < len(items) else "")
+    lines.append(fit(message or f"{len(selected)} of {len(items)} selected", width))
+    return lines
+
+
+def choose(items, path, always):
+    keys = {key for key, _ in items}
+    selected = keys & always
+    cursor, top, drawn, message = 0, 0, 0, ""
+
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    out = sys.stdout
+    try:
+        tty.setcbreak(fd)
+        out.write("\x1b[?25l")
+        while True:
+            height = max(3, min(len(items), shutil.get_terminal_size().lines - 6))
+            top = min(max(top, cursor - height + 1), cursor)
+            lines = render(items, selected, always, cursor, top, height, message)
+            if drawn:
+                out.write(f"\x1b[{drawn}A\r")
+            out.write("\x1b[J" + "\n".join(lines) + "\n")
+            out.flush()
+            drawn = len(lines)
+            message = ""
+
+            action = read_key(fd)
+            key = items[cursor][0]
+            if action == "up":
+                cursor = (cursor - 1) % len(items)
+            elif action == "down":
+                cursor = (cursor + 1) % len(items)
+            elif action == "toggle":
+                selected.symmetric_difference_update({key})
+            elif action == "all":
+                selected = set() if selected == keys else set(keys)
+            elif action == "save":
+                always.difference_update(keys)
+                always.update(selected)
+                save_preferences(path, always)
+                message = style("32", f"Saved always-update list to {path}")
+            elif action in ("submit", "quit"):
+                break
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        if drawn:
+            out.write(f"\x1b[{drawn}A\r\x1b[J")
+        out.write("\x1b[?25h")
+        out.flush()
+
+    if action == "quit" or not selected:
+        print(style("2", "No packages upgraded."))
+        return set()
+    names = [key.split(":", 1)[1] for key, _ in items if key in selected]
+    print(style("32", "✔") + f" Upgrading {len(names)}: " + ", ".join(names))
+    return selected
+
+
+def main():
+    path = preferences_path()
+    parser = argparse.ArgumentParser(
+        prog="brew myupdate",
+        description=__doc__,
+        epilog=f"Press s in the checklist to save the selection to {path}; saved packages start selected.",
+    )
+    parser.add_argument("--greedy", action="store_true", help="include self-updating and latest casks")
+    args = parser.parse_args()
+
+    try:
+        always = set(path.read_text(encoding="utf-8").splitlines())
+    except FileNotFoundError:
+        always = set()
+
+    brew = os.environ.get("HOMEBREW_BREW_FILE") or "brew"
+    subprocess.run([brew, "update"], check=True)
+    greedy = ["--greedy"] if args.greedy else []
+    outdated = json.loads(subprocess.check_output([brew, "outdated", "--json=v2", *greedy]))
+    items = [(f"{kind}:{item['name']}", item) for kind, group in KINDS for item in outdated[group]]
+    if not items:
+        print("Homebrew packages are up to date.")
+        return 0
+
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("Run brew myupdate in an interactive terminal to select upgrades.", file=sys.stderr)
+        return 1
+
+    selected = choose(items, path, always)
+    result = 0
+    for kind, _ in KINDS:
+        names = [item["name"] for key, item in items if key in selected and key.startswith(f"{kind}:")]
+        if names:
+            options = greedy if kind == "cask" else []
+            status = subprocess.run([brew, "upgrade", f"--{kind}", *options, "--", *names]).returncode
+            result = result or status
+    return result
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except EOFError:
+        sys.exit(0)
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)
+    except (OSError, ValueError) as error:
+        sys.exit(f"brew myupdate: {error}")
