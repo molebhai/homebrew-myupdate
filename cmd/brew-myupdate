@@ -67,6 +67,12 @@ def name_of(key):
     return key.split(":", 1)[1]
 
 
+def list_order(key):
+    """Casks first, then formulae, each by name."""
+    kind, name = key.split(":", 1)
+    return (kind != "cask", name)
+
+
 def read_key(fd):
     key = os.read(fd, 1).decode(errors="ignore")
     if key == "\x1b":
@@ -151,7 +157,7 @@ def installed_packages(brew):
             packages[f"formula:{formula['name']}"] = formula["installed"][-1]["version"]
     for cask in info["casks"]:
         packages[f"cask:{cask['token']}"] = cask["installed"] or cask["version"]
-    return dict(sorted(packages.items(), key=lambda item: name_of(item[0])))
+    return dict(sorted(packages.items(), key=lambda item: list_order(item[0])))
 
 
 def setup(brew, path, always, first_run):
@@ -247,6 +253,7 @@ def main():
     greedy = ["--greedy"] if args.greedy else []
     outdated = json.loads(subprocess.check_output([brew, "outdated", "--json=v2", *greedy]))
     items = [(f"{kind}:{item['name']}", item) for kind, group in KINDS for item in outdated[group]]
+    items.sort(key=lambda entry: list_order(entry[0]))
     if not items:
         print("Homebrew packages are up to date.")
         return 0

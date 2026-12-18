@@ -11,9 +11,9 @@ upgrades only the ones you select. Packages you save start selected next time.
 ↑/↓ move · space toggle · a all · s save as always · enter upgrade · q quit
 Edit the whole always-upgrade list with brew myupdate --setup.
 
-❯ ◉ git           formula  2.47.0 → 2.47.1  (always)
+❯ ◉ firefox       cask     133.0 → 133.0.3  (always)
+  ◉ git           formula  2.47.0 → 2.47.1  (always)
   ◯ node          formula  23.3.0 → 23.4.0
-  ◉ firefox       cask     133.0 → 133.0.3  (always)
 
 2 of 3 selected
 ```
