@@ -53,6 +53,21 @@ def unschedule():
     return True
 
 
+def scheduled_note():
+    """Describe the daily --auto run, or return None if there is none."""
+    try:
+        with agent_path().open("rb") as file:
+            agent = plistlib.load(file)
+        when = agent["StartCalendarInterval"]
+        greedy = " --greedy" if "--greedy" in agent["ProgramArguments"] else ""
+    except (OSError, KeyError, plistlib.InvalidFileException):
+        return None
+    return (
+        f"Automatic runs are on: brew myupdate --auto{greedy} daily at {when['Hour']:02}:{when['Minute']:02}."
+        " Stop with brew myupdate --unschedule."
+    )
+
+
 def schedule(when, greedy, brew):
     """Install a launchd agent that runs brew myupdate --auto daily at when (HH:MM)."""
     if sys.platform != "darwin":
@@ -313,6 +328,9 @@ def main():
     if args.setup:
         setup(brew, path, always, first_run)
         return 0
+    note = None if args.auto else scheduled_note()
+    if note:
+        print(style("2", note))
     if first_run and interactive and not args.auto:
         always = setup(brew, path, always, first_run)
     if args.auto:

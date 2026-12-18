@@ -85,7 +85,8 @@ brew myupdate --unschedule                # stop it
 always-upgrade list. `--schedule` runs it from a launchd agent
 (`~/Library/LaunchAgents/com.github.molebhai.brew-myupdate.plist`), so macOS
 only; on Linux, run `brew myupdate --auto` from cron. Rerun `--schedule` to
-change the time. Output goes to `~/Library/Logs/brew-myupdate.log`. If the Mac
+change the time. While it is on, a manual `brew myupdate` says so at the
+start. Output goes to `~/Library/Logs/brew-myupdate.log`. If the Mac
 is asleep at that time, launchd runs it when it wakes. A cask whose upgrade
 asks for your password fails in the log; upgrade it by hand.
 
