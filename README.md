@@ -87,8 +87,13 @@ always-upgrade list. `--schedule` runs it from a launchd agent
 only; on Linux, run `brew myupdate --auto` from cron. Rerun `--schedule` to
 change the time. While it is on, a manual `brew myupdate` says so at the
 start. Output goes to `~/Library/Logs/brew-myupdate.log`. If the Mac
-is asleep at that time, launchd runs it when it wakes. A cask whose upgrade
-asks for your password fails in the log; upgrade it by hand.
+is asleep at that time, launchd runs it when it wakes.
+
+Nobody is there to type a password, so a scheduled run skips casks whose
+upgrade runs `sudo`: ones that install a `.pkg`, or remove system files or
+services of the old version. It logs why, and they stay outdated and selected
+for your next manual `brew myupdate`. If `brew update` or an upgrade fails, or
+a cask is skipped, it shows a macOS notification pointing to the log.
 
 ## License
 

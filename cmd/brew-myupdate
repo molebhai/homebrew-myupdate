@@ -10,7 +10,10 @@
 #:      --setup                      Change the always-upgrade list: pick from
 #:                                   your installed packages, then exit.
 #:      --auto                       No checklist: upgrade only the outdated
-#:                                   packages on the always-upgrade list.
+#:                                   packages on the always-upgrade list. Run
+#:                                   unattended, it skips casks whose upgrade
+#:                                   needs `sudo` and notifies you of skips
+#:                                   and failures.
 #:      --schedule                   Run `--auto` every day at HH:MM (macOS,
 #:                                   launchd). Add `--greedy` to pass it on.
 #:      --unschedule                 Stop the daily `--auto` run.
@@ -18,6 +21,7 @@
 
 import argparse
 from datetime import datetime
+import glob
 import json
 import os
 from pathlib import Path
@@ -96,6 +100,78 @@ def schedule(when, greedy, brew):
     subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(path)], check=True)
     print(style("32", "✔") + f" Running brew myupdate --auto{' --greedy' if greedy else ''} daily at {hour:02}:{minute:02}.")
     print(style("2", f"Log: {log_path()}. Stop with brew myupdate --unschedule."))
+
+
+def notify(message):
+    """Show a macOS notification, for runs nobody is watching."""
+    if sys.platform != "darwin":
+        return
+    script = ["on run argv", 'display notification (item 1 of argv) with title "brew myupdate"', "end run"]
+    command = ["osascript", *(part for line in script for part in ("-e", line)), "--", message]
+    subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def sudo_unattended():
+    """Whether sudo can run without asking for a password here."""
+    if os.environ.get("SUDO_ASKPASS"):
+        return True
+    quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    return subprocess.run(["/usr/bin/sudo", "-n", "true"], **quiet).returncode == 0
+
+
+def existing(paths):
+    """The paths, with ~ and globs expanded, that exist."""
+    paths = [paths] if isinstance(paths, str) else paths
+    return [found for path in paths for found in glob.glob(os.path.expanduser(path))]
+
+
+def system_service(service):
+    """Whether a launchd service is installed system-wide, so removing it needs sudo."""
+    if existing([f"/Library/{folder}/{service}.plist" for folder in ("LaunchAgents", "LaunchDaemons")]):
+        return True
+    if "*" in service:
+        return False
+    quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    return subprocess.run(["launchctl", "print", f"system/{service}"], **quiet).returncode == 0
+
+
+def sudo_reason(artifacts):
+    """Say why upgrading a cask with these artifacts runs sudo, or return None.
+
+    Follows Homebrew: an upgrade installs the new version's artifacts and runs
+    the old version's uninstall directives. preflight and postflight blocks
+    are code that brew info doesn't show, so a sudo there goes unseen.
+    """
+    for artifact in artifacts:
+        if "pkg" in artifact:
+            return "installs a .pkg"
+        if "keyboard_layout" in artifact:
+            return "installs a keyboard layout"
+        for directives in artifact.get("uninstall", []):
+            if not isinstance(directives, dict):
+                continue
+            if directives.get("pkgutil"):
+                return "removes a system package"
+            if directives.get("kext"):
+                return "unloads a kernel extension"
+            for path in existing(directives.get("delete", [])):
+                return f"deletes {path}"
+            services = directives.get("launchctl", [])
+            for service in [services] if isinstance(services, str) else services:
+                if system_service(service):
+                    return f"removes system service {service}"
+    if '"sudo": true' in json.dumps(artifacts):
+        return "runs a script with sudo"
+    return None
+
+
+def needs_sudo(brew, tokens):
+    """Map each cask in tokens whose upgrade runs sudo to why."""
+    if not tokens:
+        return {}
+    info = json.loads(subprocess.check_output([brew, "info", "--json=v2", "--cask", *tokens]))
+    reasons = {cask["token"]: sudo_reason(cask["artifacts"]) for cask in info["casks"]}
+    return {token: reason for token, reason in reasons.items() if reason}
 
 
 def preferences_path():
@@ -335,8 +411,14 @@ def main():
         always = setup(brew, path, always, first_run)
     if args.auto:
         print(f"--- {datetime.now():%Y-%m-%d %H:%M} brew myupdate --auto", flush=True)
+    # Nobody is watching: no password prompt can be answered, and the log is
+    # only read when something points to it.
+    unattended = args.auto and not interactive
 
-    subprocess.run([brew, "update"], check=True)
+    if subprocess.run([brew, "update"]).returncode:
+        if unattended:
+            notify(f"brew update failed. See {log_path()}")
+        return 1
     greedy = ["--greedy"] if args.greedy else []
     outdated = json.loads(subprocess.check_output([brew, "outdated", "--json=v2", *greedy]))
     items = [(f"{kind}:{item['name']}", item) for kind, group in KINDS for item in outdated[group]]
@@ -345,8 +427,15 @@ def main():
         print("Homebrew packages are up to date.")
         return 0
 
+    skipped = {}
     if args.auto:
         selected = {key for key, _ in items} & always
+        if unattended and not sudo_unattended():
+            casks = [name_of(key) for key in selected if key.startswith("cask:")]
+            skipped = needs_sudo(brew, casks)
+            selected -= {f"cask:{token}" for token in skipped}
+            for token, reason in sorted(skipped.items()):
+                print(f"Skipping {token}: its upgrade {reason}, so sudo would ask for a password.", flush=True)
         names = [name_of(key) for key, _ in items if key in selected]
         print(f"Upgrading {len(names)}: " + ", ".join(names) if names else "None of the outdated packages are on the always-upgrade list.", flush=True)
     elif not interactive:
@@ -355,12 +444,22 @@ def main():
     else:
         selected = choose(items, path, always)
     result = 0
+    failed = []
     for kind, _ in KINDS:
         names = [item["name"] for key, item in items if key in selected and key.startswith(f"{kind}:")]
         if names:
             options = greedy if kind == "cask" else []
             status = subprocess.run([brew, "upgrade", f"--{kind}", *options, "--", *names]).returncode
             result = result or status
+            if status:
+                failed += names
+    if unattended and (failed or skipped):
+        problems = []
+        if failed:
+            problems.append(f"Upgrading failed for some of: {', '.join(failed)}. See {log_path()}.")
+        if skipped:
+            problems.append(f"Skipped {', '.join(sorted(skipped))}: needs your password. Run brew myupdate.")
+        notify(" ".join(problems))
     return result
 
 
